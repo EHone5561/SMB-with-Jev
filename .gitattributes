@@ -1,0 +1,5 @@
+# bash and git apply need LF; cmd needs CRLF; replays are raw controller bytes
+*.sh     text eol=lf
+*.patch  -text
+*.bat    text eol=crlf
+*.replay binary

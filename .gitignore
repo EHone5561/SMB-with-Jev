@@ -1,0 +1,14 @@
+# Game ROM: not distributed, supply your own
+*.nes
+
+# TypeSafe API key
+.env
+
+# Generated while running
+agent/runs/
+agent/agent.conf
+agent/*.log
+__pycache__/
+*.state
+*.inputs
+*.replay.start

@@ -1,0 +1,3 @@
+[submodule "SuperMarioBros-C"]
+	path = SuperMarioBros-C
+	url = https://github.com/MitchellSternke/SuperMarioBros-C.git
