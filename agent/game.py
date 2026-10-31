@@ -325,7 +325,14 @@ class Game:
         if self.underwater():
             follow_ups = ("SWIM_RIGHT", "SWIM_UP", "SINK", "SWIM_LEFT")
         elif self.env.player()["state"] == 0:
-            follow_ups = self.FOLLOW_UPS
+            # Only moves that would really be offered here: AMBUSH (offered only when an enemy
+            # approaches) once counted as the escape from a gap edge in 8-1 that had none
+            planning, self._planning = getattr(self, "_planning", False), True
+            try:
+                offered = self.available_macros()
+            finally:
+                self._planning = planning
+            follow_ups = tuple(m for m in self.FOLLOW_UPS if m in offered)
         else:
             follow_ups = tuple(AIR_MACROS)
         try:

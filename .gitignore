@@ -12,3 +12,4 @@ __pycache__/
 *.state
 *.inputs
 *.replay.start
+*.playlist

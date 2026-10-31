@@ -397,7 +397,7 @@ index a622992..666ace4 100644
      uint8_t getAttributeTableValue(uint16_t nametableAddress);
      uint16_t getNametableIndex(uint16_t address);
 diff --git a/source/Main.cpp b/source/Main.cpp
-index 8ad7af3..46b8859 100644
+index 8ad7af3..ca0b51a 100644
 --- a/source/Main.cpp
 +++ b/source/Main.cpp
 @@ -1,5 +1,7 @@
@@ -408,18 +408,24 @@ index 8ad7af3..46b8859 100644
  
  #include <SDL2/SDL.h>
  
-@@ -16,6 +18,10 @@ static SDL_Renderer* renderer;
+@@ -16,6 +18,16 @@ static SDL_Renderer* renderer;
  static SDL_Texture* texture;
  static SDL_Texture* scanlineTexture;
  static SMBEngine* smbEngine = nullptr;
-+static std::vector<uint8_t> replayInputs; // One controller byte per frame, from --replay
-+static size_t replayStartFrame = SIZE_MAX; // Frame at which replayStartWrites are applied
++// A recorded run: one controller byte per frame, plus RAM writes applied at one frame
++// (from "<replay>.start", for runs that started at a chosen level)
++struct Replay
++{
++    std::vector<uint8_t> inputs;
++    size_t startFrame = SIZE_MAX;
++    std::vector<std::pair<uint16_t, uint8_t>> startWrites;
++};
++static std::vector<Replay> playlist; // --replay loads one run, --playlist several played back to back
 +static bool exitAfterReplay = false; // --exit-after-replay: quit shortly after the recorded inputs end
-+static std::vector<std::pair<uint16_t, uint8_t>> replayStartWrites; // RAM writes from <replay>.start
  static uint32_t renderBuffer[RENDER_WIDTH * RENDER_HEIGHT];
  
  /**
-@@ -23,7 +29,7 @@ static uint32_t renderBuffer[RENDER_WIDTH * RENDER_HEIGHT];
+@@ -23,7 +35,7 @@ static uint32_t renderBuffer[RENDER_WIDTH * RENDER_HEIGHT];
   */
  static bool loadRomImage()
  {
@@ -428,7 +434,7 @@ index 8ad7af3..46b8859 100644
      if (file == NULL)
      {
          std::cout << "Failed to open the file \"" << Configuration::getRomFileName() << "\". Exiting.\n";
-@@ -137,8 +143,9 @@ static bool initialize()
+@@ -137,8 +149,9 @@ static bool initialize()
          desiredSpec.callback = audioCallback;
          desiredSpec.userdata = NULL;
  
@@ -440,7 +446,19 @@ index 8ad7af3..46b8859 100644
  
          // Start playing audio
          SDL_PauseAudio(0);
-@@ -171,6 +178,7 @@ static void mainLoop()
+@@ -164,13 +177,16 @@ static void shutdown()
+ 
+ static void mainLoop()
+ {
+-    SMBEngine engine(romImage);
+-    smbEngine = &engine;
+-    engine.reset();
++    // Each run in a playlist gets a fresh engine, as it was recorded from power-on
++    size_t item = 0;
++    SMBEngine* engine = new SMBEngine(romImage);
++    smbEngine = engine;
++    engine->reset();
+ 
      bool running = true;
      int progStartTime = SDL_GetTicks();
      int frame = 0;
@@ -448,21 +466,23 @@ index 8ad7af3..46b8859 100644
      while (running)
      {
          SDL_Event event;
-@@ -195,18 +203,48 @@ static void mainLoop()
+@@ -195,21 +211,76 @@ static void mainLoop()
              }
          }
  
++        const Replay* replay = item < playlist.size() ? &playlist[item] : nullptr;
++
 +        // A replay that began at a chosen level applies the same RAM writes at the same frame
-+        if (frameCount == replayStartFrame)
++        if (replay && frameCount == replay->startFrame)
 +        {
-+            for (const auto& write : replayStartWrites)
++            for (const auto& write : replay->startWrites)
 +            {
-+                engine.writeRAM(write.first, write.second);
++                engine->writeRAM(write.first, write.second);
 +            }
 +        }
 +
          const Uint8* keys = SDL_GetKeyboardState(NULL);
-         Controller& controller1 = engine.getController1();
+-        Controller& controller1 = engine.getController1();
 -        controller1.setButtonState(BUTTON_A, keys[SDL_SCANCODE_X]);
 -        controller1.setButtonState(BUTTON_B, keys[SDL_SCANCODE_Z]);
 -        controller1.setButtonState(BUTTON_SELECT, keys[SDL_SCANCODE_BACKSPACE]);
@@ -473,11 +493,12 @@ index 8ad7af3..46b8859 100644
 -        controller1.setButtonState(BUTTON_RIGHT, keys[SDL_SCANCODE_RIGHT]);
 -
 -        if (keys[SDL_SCANCODE_R])
-+        bool replaying = frameCount < replayInputs.size();
++        Controller& controller1 = engine->getController1();
++        bool replaying = replay && frameCount < replay->inputs.size();
 +        if (replaying)
 +        {
 +            // Bit i of the recorded byte is ControllerButton i
-+            uint8_t buttons = replayInputs[frameCount];
++            uint8_t buttons = replay->inputs[frameCount];
 +            for (int i = 0; i < 8; i++)
 +            {
 +                controller1.setButtonState(static_cast<ControllerButton>(i), (buttons >> i) & 1);
@@ -497,20 +518,71 @@ index 8ad7af3..46b8859 100644
 +        frameCount++;
 +
 +        // Two seconds after the last recorded input, so the end of the run stays visible
-+        if (exitAfterReplay && frameCount > replayInputs.size() + 120)
++        if (exitAfterReplay && replay && frameCount > replay->inputs.size() + 120)
 +        {
 +            running = false;
++        }
++
++        // In a playlist, once a run's inputs are over let its ending (flagpole or castle) play
++        // until the game starts loading the next level, then switch to the next run
++        if (playlist.size() > 1 && replay && frameCount > replay->inputs.size())
++        {
++            bool loadingNextArea = engine->getRAM()[0x000E] == 0x00; // GameEngineSubroutine: area loader
++            if (loadingNextArea || frameCount > replay->inputs.size() + 900)
++            {
++                if (++item >= playlist.size())
++                {
++                    break;
++                }
++                SMBEngine* next = new SMBEngine(romImage);
++                next->reset();
++                SDL_LockAudio();
++                smbEngine = next;
++                SDL_UnlockAudio();
++                delete engine;
++                engine = next;
++                frameCount = 0;
++                continue;
++            }
 +        }
 +
 +        // Resetting would desync a replay, so only allow it once the replay is over
 +        if (!replaying && keys[SDL_SCANCODE_R])
          {
              // Reset
-             engine.reset();
-@@ -262,8 +300,57 @@ static void mainLoop()
-     }
- }
+-            engine.reset();
++            engine->reset();
+         }
+         if (keys[SDL_SCANCODE_ESCAPE])
+         {
+@@ -222,8 +293,14 @@ static void mainLoop()
+             SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+         }
  
+-        engine.update();
+-        engine.render(renderBuffer);
++        engine->update();
++
++        // Skip drawing and pacing on a replay's title screen so each level starts right away
++        if (replaying && engine->getRAM()[0x0770] != 1) // OperMode 1: playing
++        {
++            continue;
++        }
++        engine->render(renderBuffer);
+ 
+         SDL_UpdateTexture(texture, NULL, renderBuffer, sizeof(uint32_t) * RENDER_WIDTH);
+ 
+@@ -260,10 +337,103 @@ static void mainLoop()
+         }
+         frame++;
+     }
++
++    SDL_LockAudio();
++    smbEngine = nullptr;
++    SDL_UnlockAudio();
++    delete engine;
++}
++
 +/**
 + * Load a recorded input file (one controller byte per frame).
 + */
@@ -523,14 +595,15 @@ index 8ad7af3..46b8859 100644
 +        return false;
 +    }
 +
++    Replay replay;
 +    int byte;
 +    while ((byte = fgetc(file)) != EOF)
 +    {
-+        replayInputs.push_back(static_cast<uint8_t>(byte));
++        replay.inputs.push_back(static_cast<uint8_t>(byte));
 +    }
 +    fclose(file);
 +
-+    std::cout << "Replaying " << replayInputs.size() << " frames from \"" << fileName << "\".\n";
++    std::cout << "Replaying " << replay.inputs.size() << " frames from \"" << fileName << "\".\n";
 +
 +    // Optional "<replay>.start": a frame number, then "address value" pairs (hex) of RAM
 +    // writes made at that frame, used by runs that started at a chosen level
@@ -541,22 +614,60 @@ index 8ad7af3..46b8859 100644
 +        unsigned long frame;
 +        if (fscanf(startFile, "%lu", &frame) == 1)
 +        {
-+            replayStartFrame = frame;
++            replay.startFrame = frame;
 +            unsigned int address, value;
 +            while (fscanf(startFile, "%x %x", &address, &value) == 2)
 +            {
-+                replayStartWrites.push_back(std::make_pair(static_cast<uint16_t>(address), static_cast<uint8_t>(value)));
++                replay.startWrites.push_back(std::make_pair(static_cast<uint16_t>(address), static_cast<uint8_t>(value)));
 +            }
-+            std::cout << "Applying " << replayStartWrites.size() << " start RAM writes at frame " << frame << ".\n";
++            std::cout << "Applying " << replay.startWrites.size() << " start RAM writes at frame " << frame << ".\n";
 +        }
 +        fclose(startFile);
 +    }
++    playlist.push_back(replay);
 +    return true;
 +}
 +
++/**
++ * Load a playlist: one replay file path per line (blank lines and lines starting with # are skipped).
++ */
++static bool loadPlaylist(const char* fileName)
++{
++    FILE* file = fopen(fileName, "r");
++    if (file == NULL)
++    {
++        std::cout << "Failed to open the playlist \"" << fileName << "\". Exiting.\n";
++        return false;
++    }
++    char line[1024];
++    while (fgets(line, sizeof(line), file) != NULL)
++    {
++        std::string path(line);
++        while (!path.empty() && (path.back() == '\n' || path.back() == '\r' || path.back() == ' '))
++        {
++            path.pop_back();
++        }
++        if (path.empty() || path[0] == '#')
++        {
++            continue;
++        }
++        if (!loadReplay(path.c_str()))
++        {
++            fclose(file);
++            return false;
++        }
++    }
++    fclose(file);
++    return !playlist.empty();
+ }
+ 
  int main(int argc, char** argv)
  {
 +    if (argc >= 3 && strcmp(argv[1], "--replay") == 0 && !loadReplay(argv[2]))
++    {
++        return -1;
++    }
++    if (argc >= 3 && strcmp(argv[1], "--playlist") == 0 && !loadPlaylist(argv[2]))
 +    {
 +        return -1;
 +    }
